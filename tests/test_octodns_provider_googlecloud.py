@@ -1259,7 +1259,9 @@ class TestGoogleCloudDnssec(TestCase):
         zone = Zone('unit.tests.', [])
         if hasattr(zone, 'dnssec'):
             zone.dnssec = {}
-        provider._process_desired_zone(zone)
+        desired = provider._process_desired_zone(zone)
+        self.assertIs(zone, desired)
+        self.assertEqual({}, getattr(desired, 'dnssec', {}))
 
     # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
     @skipIf(not octodns_supports_dnssec, 'octoDNS without DNSSEC support')

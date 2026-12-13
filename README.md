@@ -74,10 +74,11 @@ GoogleCloudProvider support full root NS record management
 
 GoogleCloudProvider supports the zone-level `dnssec.enabled` setting. It requires an octoDNS release with DNSSEC support, which hasn't been released yet.
 
-- A zone whose Google Cloud DNS DNSSEC state is `on` or `transfer` is considered signed. `off`, or no DNSSEC config, is unsigned. octoDNS enables signing by setting the state to `on` and disables it by setting it to `off`. A zone in `transfer` state is left alone, octoDNS doesn't switch between `transfer` and `on`.
+- A zone whose Google Cloud DNS DNSSEC state is `on` or `transfer` is considered signed. `off`, or no DNSSEC config, is unsigned. octoDNS enables signing by setting the state to `on` and disables it by setting it to `off`. octoDNS doesn't switch between `transfer` and `on`: `enabled: true` leaves a zone in `transfer` state as it is, and `enabled: false` sets it to `off` the same as a zone in `on` state.
 - The zone's signing keys are reported as KSKs or ZSKs, with the DS records Google Cloud DNS provides. Active keys are `active` and inactive keys, which only remain so resolvers can validate existing signatures, are `retired`. After enabling DNSSEC the DS records are logged so they can be published at the parent.
 - Private zones don't support DNSSEC. `dnssec.enabled: true` on one is ignored, or an error with `strict_supports`.
-- The key algorithm and NSEC/NSEC3 are left at Google Cloud DNS's defaults.
+- The key algorithm and NSEC/NSEC3 are left at Google Cloud DNS's defaults, RSASHA256 with a 2048-bit KSK and a 1024-bit ZSK, and NSEC3.
+- Changing DNSSEC needs the `dns.managedZones.update` and `dns.managedZoneOperations.get` permissions, and reporting keys needs `dns.dnsKeys.list`. `roles/dns.admin` has all three.
 - octoDNS can't change the parent's DS records. Remove the DS at the parent before disabling DNSSEC, otherwise validating resolvers will fail to resolve the zone.
 
 #### Dynamic
