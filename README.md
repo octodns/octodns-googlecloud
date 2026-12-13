@@ -78,7 +78,7 @@ GoogleCloudProvider supports the zone-level `dnssec.enabled` setting. It require
 - The zone's signing keys are reported as KSKs or ZSKs, with the DS records Google Cloud DNS provides. Active keys are `active` and inactive keys, which only remain so resolvers can validate existing signatures, are `retired`. After enabling DNSSEC the DS records are logged so they can be published at the parent.
 - Private zones don't support DNSSEC. `dnssec.enabled: true` on one is ignored, or an error with `strict_supports`.
 - The key algorithm and NSEC/NSEC3 are left at Google Cloud DNS's defaults, RSASHA256 with a 2048-bit KSK and a 1024-bit ZSK, and NSEC3.
-- Changing DNSSEC needs the `dns.managedZones.update` and `dns.managedZoneOperations.get` permissions, and reporting keys needs `dns.dnsKeys.list`. `roles/dns.admin` has all three.
+- Changing DNSSEC needs the `dns.managedZones.update`, `dns.managedZones.get` and `dns.managedZoneOperations.get` permissions, and reporting keys needs `dns.dnsKeys.list`. `roles/dns.admin` has all of these.
 - octoDNS can't change the parent's DS records. Remove the DS at the parent before disabling DNSSEC, otherwise validating resolvers will fail to resolve the zone.
 
 #### Dynamic
