@@ -226,6 +226,37 @@ class GoogleCloudProvider(BaseProvider):
 
         return desired
 
+    # google-cloud-dns has no public DNSSEC API, so DNSSEC depends on two of
+    # its private attributes, ManagedZone._properties and
+    # Client._connection.api_request. They're only used through these helpers.
+    def _gcloud_zone_properties(self, gcloud_zone):
+        return gcloud_zone._properties
+
+    def _gcloud_api_request(self, **kwargs):
+        return self.gcloud_client._connection.api_request(**kwargs)
+
+    def _gcloud_dnssec_config_state(self, gcloud_zone):
+        # no dnssecConfig, or no state in it, is off
+        config = self._gcloud_zone_properties(gcloud_zone).get('dnssecConfig')
+        return (config or {}).get('state', 'off')
+
+    def _gcloud_zone_operation_pending(self, gcloud_zone):
+        '''True if any of the zone's operations is pending. Sort direction
+        is undocumented so every page is read.'''
+        path = f'{gcloud_zone.path}/operations'
+        query_params = {}
+        while True:
+            resp = self._gcloud_api_request(
+                method='GET', path=path, query_params=query_params
+            )
+            for operation in resp.get('operations', []):
+                if operation.get('status') == 'pending':
+                    return True
+            page_token = resp.get('nextPageToken')
+            if not page_token:
+                return False
+            query_params = {'pageToken': page_token}
+
     def _dnssec_state(self, zone):
         gcloud_zone = self.gcloud_zones.get(zone.name)
         if gcloud_zone is None:
@@ -234,9 +265,7 @@ class GoogleCloudProvider(BaseProvider):
             return {'signing': False}
         if self._is_zone_private(gcloud_zone):
             return {'signing': False, 'provider_state': 'private'}
-        state = (gcloud_zone._properties.get('dnssecConfig') or {}).get(
-            'state', 'off'
-        )
+        state = self._gcloud_dnssec_config_state(gcloud_zone)
         try:
             signing = self._DNSSEC_STATES[state]
         except KeyError:
@@ -252,19 +281,28 @@ class GoogleCloudProvider(BaseProvider):
                 'in_progress': True,
                 'provider_state': state,
             }
-        return {'signing': signing, 'provider_state': state}
+        result = {'signing': signing, 'provider_state': state}
+        # The API documents no guarantee that dnssecConfig.state reflects a
+        # PATCH while its operation is pending, so a pending zone operation
+        # holds DNSSEC planning (core plans nothing while in_progress) rather
+        # than repeating the PATCH. It clears when Google finishes the
+        # operation.
+        if self._gcloud_zone_operation_pending(gcloud_zone):
+            result['in_progress'] = True
+        return result
 
     def _dnssec_keys(self, zone):
         gcloud_zone = self.gcloud_zones.get(zone.name)
         if gcloud_zone is None or self._is_zone_private(gcloud_zone):
             return []
+        if self._gcloud_dnssec_config_state(gcloud_zone) == 'off':
+            return []
 
-        connection = self.gcloud_client._connection
         path = f'{gcloud_zone.path}/dnsKeys'
         query_params = {'digestType': 'sha256'}
         keys = []
         while True:
-            resp = connection.api_request(
+            resp = self._gcloud_api_request(
                 method='GET', path=path, query_params=query_params
             )
             for key in resp.get('dnsKeys', []):
@@ -321,8 +359,7 @@ class GoogleCloudProvider(BaseProvider):
     def _dnssec_set_state(self, gcloud_zone, zone, state):
         '''Sets the zone's dnssecConfig state and waits for the change to be
         sent to the authoritative servers.'''
-        connection = self.gcloud_client._connection
-        operation = connection.api_request(
+        operation = self._gcloud_api_request(
             method='PATCH',
             path=gcloud_zone.path,
             data={'dnssecConfig': {'state': state}},
@@ -333,7 +370,7 @@ class GoogleCloudProvider(BaseProvider):
         while operation.get('status') == 'pending' and tries < 120:
             self.log.debug('Waiting for DNSSEC change to complete')
             time.sleep(self.CHANGE_LOOP_WAIT)
-            operation = connection.api_request(
+            operation = self._gcloud_api_request(
                 method='GET',
                 path=f'{gcloud_zone.path}/operations/{operation["id"]}',
             )
@@ -395,7 +432,10 @@ class GoogleCloudProvider(BaseProvider):
 
         :return: True if the zone is private, False otherwise
         """
-        return zone._properties.get('visibility', '') == 'private'
+        return (
+            self._gcloud_zone_properties(zone).get('visibility', '')
+            == 'private'
+        )
 
     def _filter_zone(self, zone: ManagedZone) -> bool:
         """Determine if the zone matches filtering criteria.
