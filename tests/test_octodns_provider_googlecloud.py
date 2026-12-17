@@ -1002,6 +1002,9 @@ class TestGoogleCloudDnssec(TestCase):
     def test_dnssec_keys_none(self):
         provider = self._get_provider()
         zone = self._zone()
+        # an empty response, so a stray call fails the assertions below
+        # rather than paging forever through MagicMocks
+        self.connection.api_request.return_value = {}
 
         # missing zone
         provider._gcloud_zones = {'other.tests.': Mock()}
