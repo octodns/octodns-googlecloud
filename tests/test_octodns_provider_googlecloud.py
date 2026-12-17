@@ -1473,3 +1473,38 @@ class TestGoogleCloudDnssec(TestCase):
         self.assertIsNone(provider.plan(enable))
         gcloud_zone._properties = {'dnssecConfig': {'state': 'on'}}
         self.assertIsNone(provider.plan(disable))
+
+    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+    @skipIf(not octodns_supports_dnssec, 'octoDNS without DNSSEC support')
+    def test_apply_core_plan(self):
+        from octodns.provider.base import DnssecOperation
+
+        provider = self._get_provider()
+        gcloud_zone = self._gcloud_zone(provider)
+        gcloud_zone.changes.return_value.status = 'done'
+        provider.populate = Mock(return_value=True)
+        provider._dnssec_enable = Mock()
+        provider._dnssec_stop_signing = Mock()
+        # no operations
+        self.connection.api_request.return_value = {}
+
+        # core plans DnssecOperation members, which _apply runs
+        plan = provider.plan(Zone('unit.tests.', [], dnssec={'enabled': True}))
+        self.assertEqual(
+            [DnssecOperation.ENABLE], plan.meta['dnssec']['operations']
+        )
+        self.assertEqual({'dnssec': plan.meta['dnssec']}, plan.dnssec_meta)
+        provider._apply(plan)
+        provider._dnssec_enable.assert_called_once_with(
+            gcloud_zone, plan.desired
+        )
+
+        gcloud_zone._properties = {'dnssecConfig': {'state': 'on'}}
+        plan = provider.plan(Zone('unit.tests.', [], dnssec={'enabled': False}))
+        self.assertEqual(
+            [DnssecOperation.STOP_SIGNING], plan.meta['dnssec']['operations']
+        )
+        provider._apply(plan)
+        provider._dnssec_stop_signing.assert_called_once_with(
+            gcloud_zone, plan.desired
+        )

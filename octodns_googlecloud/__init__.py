@@ -77,8 +77,9 @@ class GoogleCloudProvider(BaseProvider):
     # it just stops key rotation and allows importing DNSKEYs for migrations.
     _DNSSEC_STATES = {'off': False, 'on': True, 'transfer': True}
 
-    # Operation names from core's BaseProvider.DNSSEC_OP_*, spelled out so
-    # this module doesn't need a core release that defines them. withdraw_ds
+    # Values of core's DnssecOperation, spelled out as plain strings so this
+    # module doesn't need a core release that defines it. Its members are str
+    # and hash as their values, so they look up here directly. withdraw_ds
     # isn't something Google Cloud DNS can do, SUPPORTS_DNSSEC_DS_WITHDRAWAL
     # is False.
     _DNSSEC_OPERATIONS = {
