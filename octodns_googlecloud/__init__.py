@@ -60,8 +60,32 @@ class GoogleCloudProvider(BaseProvider):
     SUPPORTS_GEO = False
     SUPPORTS_DYNAMIC = False
     SUPPORTS_ROOT_NS = True
+    SUPPORTS_DNSSEC = True
 
     CHANGE_LOOP_WAIT = 5
+
+    # DNSSEC algorithm and digest type names to their IANA numbers
+    _DNSSEC_ALGORITHMS = {
+        'rsasha1': 5,
+        'rsasha256': 8,
+        'rsasha512': 10,
+        'ecdsap256sha256': 13,
+        'ecdsap384sha384': 14,
+    }
+    _DNSSEC_DIGEST_TYPES = {'sha1': 1, 'sha256': 2, 'sha384': 4}
+    # dnssecConfig.state to whether the zone is signed. transfer is signed too,
+    # it just stops key rotation and allows importing DNSKEYs for migrations.
+    _DNSSEC_STATES = {'off': False, 'on': True, 'transfer': True}
+
+    # Values of core's DnssecOperation, spelled out as plain strings so this
+    # module doesn't need a core release that defines it. Its members are str
+    # and hash as their values, so they look up here directly. withdraw_ds
+    # isn't something Google Cloud DNS can do, SUPPORTS_DNSSEC_DS_WITHDRAWAL
+    # is False.
+    _DNSSEC_OPERATIONS = {
+        'enable': '_dnssec_enable',
+        'stop_signing': '_dnssec_stop_signing',
+    }
 
     def __init__(
         self,
@@ -174,6 +198,212 @@ class GoogleCloudProvider(BaseProvider):
                 timeout = i * self.CHANGE_LOOP_WAIT
                 raise RuntimeError(f"Timeout reached after {timeout} seconds")
 
+        # The DNSSEC operations core planned, exactly as its processors and
+        # disable checks see them. Plan.dnssec_meta only exists in octoDNS
+        # releases with DNSSEC support, the only ones that plan DNSSEC. Done
+        # after the records so a zone that doesn't exist yet has been created.
+        dnssec_meta = getattr(plan, 'dnssec_meta', None)
+        if dnssec_meta:
+            for operation in dnssec_meta['dnssec']['operations']:
+                try:
+                    fn = getattr(self, self._DNSSEC_OPERATIONS[operation])
+                except KeyError:
+                    raise RuntimeError(
+                        f'{desired.decoded_name}: unsupported DNSSEC '
+                        f'operation {operation}'
+                    )
+                fn(gcloud_zone, desired)
+
+    def _process_desired_zone(self, desired, *args, **kwargs):
+        desired = super()._process_desired_zone(desired, *args, **kwargs)
+
+        # released octoDNS core's Zone has no dnssec
+        if (getattr(desired, 'dnssec', None) or {}).get('enabled') is True:
+            gcloud_zone = self.gcloud_zones.get(desired.name)
+            if gcloud_zone and self._is_zone_private(gcloud_zone):
+                self.supports_warn_or_except(
+                    f'DNSSEC not supported for private zone {desired.decoded_name}',
+                    'ignoring dnssec config',
+                )
+                desired.dnssec = {}
+
+        return desired
+
+    # google-cloud-dns has no public DNSSEC API, so DNSSEC depends on two of
+    # its private attributes, ManagedZone._properties and
+    # Client._connection.api_request. They're only used through these helpers.
+    def _gcloud_zone_properties(self, gcloud_zone):
+        return gcloud_zone._properties
+
+    def _gcloud_api_request(self, **kwargs):
+        return self.gcloud_client._connection.api_request(**kwargs)
+
+    def _gcloud_dnssec_config_state(self, gcloud_zone):
+        # no dnssecConfig, or no state in it, is off
+        config = self._gcloud_zone_properties(gcloud_zone).get('dnssecConfig')
+        return (config or {}).get('state', 'off')
+
+    def _gcloud_zone_operation_pending(self, gcloud_zone):
+        '''True if any of the zone's operations is pending. Sort direction
+        is undocumented so every page is read.'''
+        path = f'{gcloud_zone.path}/operations'
+        query_params = {}
+        while True:
+            resp = self._gcloud_api_request(
+                method='GET', path=path, query_params=query_params
+            )
+            for operation in resp.get('operations', []):
+                if operation.get('status') == 'pending':
+                    return True
+            page_token = resp.get('nextPageToken')
+            if not page_token:
+                return False
+            query_params = {'pageToken': page_token}
+
+    def _dnssec_state(self, zone):
+        gcloud_zone = self.gcloud_zones.get(zone.name)
+        if gcloud_zone is None:
+            # signing a zone that doesn't exist yet happens after _apply
+            # creates it
+            return {'signing': False}
+        if self._is_zone_private(gcloud_zone):
+            return {'signing': False, 'provider_state': 'private'}
+        state = self._gcloud_dnssec_config_state(gcloud_zone)
+        try:
+            signing = self._DNSSEC_STATES[state]
+        except KeyError:
+            # Don't plan anything on top of a state we don't know
+            self.log.warning(
+                '_dnssec_state: %s has unrecognized DNSSEC state %s, '
+                'treating it as in progress',
+                zone.decoded_name,
+                state,
+            )
+            return {
+                'signing': None,
+                'in_progress': True,
+                'provider_state': state,
+            }
+        result = {'signing': signing, 'provider_state': state}
+        # The API documents no guarantee that dnssecConfig.state reflects a
+        # PATCH while its operation is pending, so a pending zone operation
+        # holds DNSSEC planning (core plans nothing while in_progress) rather
+        # than repeating the PATCH. It clears when Google finishes the
+        # operation.
+        if self._gcloud_zone_operation_pending(gcloud_zone):
+            result['in_progress'] = True
+        return result
+
+    def _dnssec_keys(self, zone):
+        gcloud_zone = self.gcloud_zones.get(zone.name)
+        if gcloud_zone is None or self._is_zone_private(gcloud_zone):
+            return []
+        if self._gcloud_dnssec_config_state(gcloud_zone) == 'off':
+            return []
+
+        path = f'{gcloud_zone.path}/dnsKeys'
+        query_params = {'digestType': 'sha256'}
+        keys = []
+        while True:
+            resp = self._gcloud_api_request(
+                method='GET', path=path, query_params=query_params
+            )
+            for key in resp.get('dnsKeys', []):
+                if not key.get('publicKey'):
+                    # still being generated
+                    continue
+                algorithm = self._DNSSEC_ALGORITHMS.get(key.get('algorithm'))
+                if algorithm is None:
+                    self.log.warning(
+                        '_dnssec_keys: %s has a key with unsupported '
+                        'algorithm %s, ignoring it',
+                        zone.decoded_name,
+                        key.get('algorithm'),
+                    )
+                    continue
+                ksk = key.get('type') == 'keySigning'
+                # Google defines inactive keys as still present as DNSKEYs
+                # only so resolvers can validate existing signatures, that's
+                # retired. There's no separate pre-publish or standby flag.
+                entry = {
+                    'dnskey': {
+                        'flags': 257 if ksk else 256,
+                        'protocol': 3,
+                        'algorithm': algorithm,
+                        'public_key': key['publicKey'],
+                    },
+                    'role': 'ksk' if ksk else 'zsk',
+                    'state': 'active' if key.get('isActive') else 'retired',
+                }
+                # Google's own DS for the key, which core checks against the
+                # DNSKEY. Only KSKs have any.
+                ds = [
+                    {
+                        'key_tag': key['keyTag'],
+                        'algorithm': algorithm,
+                        'digest_type': self._DNSSEC_DIGEST_TYPES[
+                            digest['type']
+                        ],
+                        'digest': digest['digest'],
+                    }
+                    for digest in key.get('digests', [])
+                    if digest.get('type') in self._DNSSEC_DIGEST_TYPES
+                    and digest.get('digest')
+                ]
+                if ds:
+                    entry['ds'] = ds
+                keys.append(entry)
+            page_token = resp.get('nextPageToken')
+            if not page_token:
+                break
+            query_params = {'digestType': 'sha256', 'pageToken': page_token}
+        return keys
+
+    def _dnssec_set_state(self, gcloud_zone, zone, state):
+        '''Sets the zone's dnssecConfig state and waits for the change to be
+        sent to the authoritative servers.'''
+        operation = self._gcloud_api_request(
+            method='PATCH',
+            path=gcloud_zone.path,
+            data={'dnssecConfig': {'state': state}},
+        )
+        # https://cloud.google.com/dns/docs/reference/rest/v1/operations
+        # status can be one of either "pending" or "done"
+        tries = 0
+        while operation.get('status') == 'pending' and tries < 120:
+            self.log.debug('Waiting for DNSSEC change to complete')
+            time.sleep(self.CHANGE_LOOP_WAIT)
+            operation = self._gcloud_api_request(
+                method='GET',
+                path=f'{gcloud_zone.path}/operations/{operation["id"]}',
+            )
+            tries += 1
+        if operation.get('status') == 'pending':
+            # the change was accepted, Google carries on without us
+            self.log.warning(
+                '_dnssec_set_state: %s still waiting for Google Cloud DNS to '
+                'set DNSSEC state %s after %s seconds, it continues there',
+                zone.decoded_name,
+                state,
+                tries * self.CHANGE_LOOP_WAIT,
+            )
+        # so later calls see the new state
+        gcloud_zone.reload()
+
+    def _dnssec_enable(self, gcloud_zone, zone):
+        self.log.info(
+            '_dnssec_enable: enabling DNSSEC for %s', zone.decoded_name
+        )
+        self._dnssec_set_state(gcloud_zone, zone, 'on')
+        # core's, best effort
+        self._dnssec_log_ds(zone)
+
+    def _dnssec_stop_signing(self, gcloud_zone, zone):
+        self.log.info(
+            '_dnssec_stop_signing: disabling DNSSEC for %s', zone.decoded_name
+        )
+        self._dnssec_set_state(gcloud_zone, zone, 'off')
+
     def _create_gcloud_zone(self, dns_name):
         """Creates a google cloud ManagedZone with dns_name, and zone named
         derived from it. calls .create() method and returns it.
@@ -205,7 +435,10 @@ class GoogleCloudProvider(BaseProvider):
 
         :return: True if the zone is private, False otherwise
         """
-        return zone._properties.get('visibility', '') == 'private'
+        return (
+            self._gcloud_zone_properties(zone).get('visibility', '')
+            == 'private'
+        )
 
     def _filter_zone(self, zone: ManagedZone) -> bool:
         """Determine if the zone matches filtering criteria.

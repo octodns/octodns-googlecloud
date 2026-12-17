@@ -2,9 +2,13 @@
 #
 #
 
-from unittest import TestCase
+from unittest import TestCase, skipIf
 from unittest.mock import Mock, PropertyMock, patch
 
+from google.auth.credentials import AnonymousCredentials
+from google.cloud import dns as gcloud_dns
+
+from octodns.provider import ProviderException, SupportsException
 from octodns.provider.base import BaseProvider, Plan
 from octodns.record import Create, Delete, Record, Update
 from octodns.zone import Zone
@@ -14,6 +18,9 @@ from octodns_googlecloud import (
     _batched_iterator,
     add_trailing_dot,
 )
+
+# Released octoDNS core doesn't have DNSSEC support yet
+octodns_supports_dnssec = hasattr(BaseProvider, '_dnssec_state')
 
 zone = Zone(name='unit.tests.', sub_zones=[])
 octo_records = []
@@ -746,3 +753,795 @@ class TestBatchedIterator(TestCase):
         self.assertEqual(range(1000, 2000), b)
         self.assertEqual(48, len(c))
         self.assertEqual(range(2000, 2048), c)
+
+
+class TestGoogleCloudDnssec(TestCase):
+    # 64 byte ECDSA P-256 shaped public keys, with the key tags and SHA-256
+    # DS digests for unit.tests. computed independently from RFC 4034
+    ZSK = 'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+Pw=='
+    KSK = 'QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl9gYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1+fw=='
+    KSK_DS_DIGEST = (
+        'C229401671848CAD33AC10B66B09740873EED819A6F9B5DD165395F0F66342CC'
+    )
+    PATH = '/projects/mock/managedZones/unit-tests'
+
+    @patch('octodns_googlecloud.dns')
+    def _get_provider(self, _, **kwargs):
+        kwargs.setdefault('strict_supports', False)
+        provider = GoogleCloudProvider(id='mock', project='mock', **kwargs)
+        self.connection = provider.gcloud_client._connection
+        if not octodns_supports_dnssec:
+            # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+            provider._dnssec_log_ds = Mock()
+        return provider
+
+    def _gcloud_zone(self, provider, properties=None, exists=True):
+        gcloud_zone = Mock()
+        gcloud_zone.dns_name = 'unit.tests.'
+        gcloud_zone.name = 'unit-tests'
+        gcloud_zone.path = self.PATH
+        gcloud_zone._properties = (
+            {'visibility': 'public'} if properties is None else properties
+        )
+        if exists:
+            provider._gcloud_zones = {'unit.tests.': gcloud_zone}
+        return gcloud_zone
+
+    def _zone(self, enabled=True):
+        zone = Zone('unit.tests.', [])
+        # set directly, released octoDNS core's Zone doesn't take dnssec
+        zone.dnssec = {'enabled': enabled}
+        return zone
+
+    def _dns_key(self, **kwargs):
+        key = {
+            'id': '0',
+            'algorithm': 'ecdsap256sha256',
+            'publicKey': self.ZSK,
+            'isActive': True,
+            'type': 'zoneSigning',
+            'keyTag': 59408,
+        }
+        key.update(kwargs)
+        return key
+
+    def _ksk(self, **kwargs):
+        key = self._dns_key(
+            id='1',
+            publicKey=self.KSK,
+            type='keySigning',
+            keyTag=61465,
+            digests=[{'type': 'sha256', 'digest': self.KSK_DS_DIGEST}],
+        )
+        key.update(kwargs)
+        return key
+
+    def _plan(self, zone, operations):
+        plan = Plan(
+            zone,
+            zone,
+            [],
+            True,
+            meta={
+                'dnssec': {
+                    'state': {'signing': False},
+                    'enabled': True,
+                    'operations': operations,
+                }
+            },
+        )
+        if not hasattr(Plan, 'dnssec_meta'):
+            # TODO(dnssec): remove this once octodns core with DNSSEC support
+            # is released, it stands in for Plan.dnssec_meta
+            plan.dnssec_meta = {'dnssec': plan.meta['dnssec']}
+        return plan
+
+    def test_supports(self):
+        provider = self._get_provider()
+        self.assertTrue(provider.SUPPORTS_DNSSEC)
+        # released core doesn't have it
+        self.assertFalse(
+            getattr(provider, 'SUPPORTS_DNSSEC_DS_WITHDRAWAL', False)
+        )
+
+    def test_gcloud_private_attributes(self):
+        # DNSSEC relies on private attributes of google-cloud-dns, which has
+        # no public DNSSEC API. This fails if a release removes them.
+        client = gcloud_dns.Client(
+            project='mock', credentials=AnonymousCredentials()
+        )
+        gcloud_zone = client.zone('unit-tests', 'unit.tests.')
+        self.assertIsInstance(
+            gcloud_zone._properties,
+            dict,
+            'google-cloud-dns ManagedZone._properties is missing or not a dict',
+        )
+        self.assertTrue(
+            callable(getattr(client._connection, 'api_request', None)),
+            'google-cloud-dns Client._connection.api_request is missing or '
+            'not callable',
+        )
+
+    def test_gcloud_helpers(self):
+        provider = self._get_provider()
+        gcloud_zone = Mock()
+        gcloud_zone._properties = {'a': 'b'}
+        self.assertIs(
+            gcloud_zone._properties,
+            provider._gcloud_zone_properties(gcloud_zone),
+        )
+        self.connection.api_request.return_value = {'x': 1}
+        self.assertEqual(
+            {'x': 1}, provider._gcloud_api_request(method='GET', path='/p')
+        )
+        self.connection.api_request.assert_called_once_with(
+            method='GET', path='/p'
+        )
+
+    def test_dnssec_zone_operation_pending(self):
+        provider = self._get_provider()
+        gcloud_zone = self._gcloud_zone(provider)
+        ops = f'{self.PATH}/operations'
+
+        # no operations key
+        self.connection.api_request.return_value = {}
+        self.assertFalse(provider._gcloud_zone_operation_pending(gcloud_zone))
+        self.connection.api_request.assert_called_once_with(
+            method='GET', path=ops, query_params={}
+        )
+
+        # all done
+        self.connection.reset_mock()
+        self.connection.api_request.return_value = {
+            'operations': [{'status': 'done'}, {'status': 'done'}]
+        }
+        self.assertFalse(provider._gcloud_zone_operation_pending(gcloud_zone))
+
+        # pending on a later page, every page is read
+        self.connection.reset_mock()
+        self.connection.api_request.side_effect = [
+            {'operations': [{'status': 'done'}], 'nextPageToken': 'next'},
+            {'operations': [{'status': 'done'}, {'status': 'pending'}]},
+        ]
+        self.assertTrue(provider._gcloud_zone_operation_pending(gcloud_zone))
+        self.assertEqual(
+            [{}, {'pageToken': 'next'}],
+            [
+                c.kwargs['query_params']
+                for c in self.connection.api_request.call_args_list
+            ],
+        )
+
+        # pending on the first page stops reading
+        self.connection.reset_mock()
+        self.connection.api_request.side_effect = [
+            {'operations': [{'status': 'pending'}], 'nextPageToken': 'next'}
+        ]
+        self.assertTrue(provider._gcloud_zone_operation_pending(gcloud_zone))
+        self.assertEqual(1, self.connection.api_request.call_count)
+
+    def test_dnssec_state(self):
+        provider = self._get_provider()
+        zone = self._zone()
+        self.connection.api_request.return_value = {}
+
+        # zone doesn't exist yet
+        provider._gcloud_zones = {'other.tests.': Mock()}
+        self.assertEqual({'signing': False}, provider._dnssec_state(zone))
+
+        # no dnssecConfig is off
+        gcloud_zone = self._gcloud_zone(provider)
+        self.assertEqual(
+            {'signing': False, 'provider_state': 'off'},
+            provider._dnssec_state(zone),
+        )
+
+        for state, signing in (
+            ('off', False),
+            ('on', True),
+            ('transfer', True),
+        ):
+            gcloud_zone._properties = {'dnssecConfig': {'state': state}}
+            self.assertEqual(
+                {'signing': signing, 'provider_state': state},
+                provider._dnssec_state(zone),
+            )
+
+        # dnssecConfig without a state is off
+        gcloud_zone._properties = {'dnssecConfig': {'nonExistence': 'nsec3'}}
+        self.assertEqual(
+            {'signing': False, 'provider_state': 'off'},
+            provider._dnssec_state(zone),
+        )
+
+        # private zones can't be signed
+        gcloud_zone._properties = {
+            'visibility': 'private',
+            'dnssecConfig': {'state': 'on'},
+        }
+        self.assertEqual(
+            {'signing': False, 'provider_state': 'private'},
+            provider._dnssec_state(zone),
+        )
+
+        # unknown state, nothing should be planned on top of it
+        gcloud_zone._properties = {'dnssecConfig': {'state': 'bogus'}}
+        with self.assertLogs(provider.log, 'WARNING') as logs:
+            self.assertEqual(
+                {
+                    'signing': None,
+                    'in_progress': True,
+                    'provider_state': 'bogus',
+                },
+                provider._dnssec_state(zone),
+            )
+        self.assertTrue(any('unrecognized' in m for m in logs.output))
+
+        # a pending operation is in progress, whatever the state says
+        gcloud_zone._properties = {'dnssecConfig': {'state': 'on'}}
+        self.connection.api_request.return_value = {
+            'operations': [{'status': 'pending'}]
+        }
+        self.assertEqual(
+            {'signing': True, 'in_progress': True, 'provider_state': 'on'},
+            provider._dnssec_state(zone),
+        )
+        gcloud_zone._properties = {}
+        self.assertEqual(
+            {'signing': False, 'in_progress': True, 'provider_state': 'off'},
+            provider._dnssec_state(zone),
+        )
+
+        # operations are only listed for existing public zones with a
+        # recognized state
+        self.connection.reset_mock()
+        gcloud_zone._properties = {'visibility': 'private'}
+        provider._dnssec_state(zone)
+        gcloud_zone._properties = {'dnssecConfig': {'state': 'bogus'}}
+        with self.assertLogs(provider.log, 'WARNING'):
+            provider._dnssec_state(zone)
+        provider._gcloud_zones = {'other.tests.': Mock()}
+        provider._dnssec_state(zone)
+        self.connection.api_request.assert_not_called()
+
+    def test_dnssec_keys_none(self):
+        provider = self._get_provider()
+        zone = self._zone()
+        # an empty response, so a stray call fails the assertions below
+        # rather than paging forever through MagicMocks
+        self.connection.api_request.return_value = {}
+
+        # missing zone
+        provider._gcloud_zones = {'other.tests.': Mock()}
+        self.assertEqual([], provider._dnssec_keys(zone))
+        self.connection.api_request.assert_not_called()
+
+        # private zone
+        self._gcloud_zone(provider, {'visibility': 'private'})
+        self.assertEqual([], provider._dnssec_keys(zone))
+        self.connection.api_request.assert_not_called()
+
+        # off, in any of its forms, doesn't list keys
+        for properties in (
+            {},
+            {'dnssecConfig': {}},
+            {'dnssecConfig': {'state': 'off'}},
+        ):
+            self._gcloud_zone(provider, properties)
+            self.assertEqual([], provider._dnssec_keys(zone))
+            self.connection.api_request.assert_not_called()
+
+        # no keys
+        self._gcloud_zone(provider, {'dnssecConfig': {'state': 'on'}})
+        self.connection.api_request.return_value = {'kind': 'dns#dnsKeysList'}
+        self.assertEqual([], provider._dnssec_keys(zone))
+        self.connection.api_request.assert_called_once_with(
+            method='GET',
+            path=f'{self.PATH}/dnsKeys',
+            query_params={'digestType': 'sha256'},
+        )
+
+        # transfer and unrecognized states still list keys
+        for state in ('transfer', 'bogus'):
+            self.connection.reset_mock()
+            self._gcloud_zone(provider, {'dnssecConfig': {'state': state}})
+            self.assertEqual([], provider._dnssec_keys(zone))
+            self.assertEqual(1, self.connection.api_request.call_count)
+
+    def test_dnssec_keys(self):
+        provider = self._get_provider()
+        zone = self._zone()
+        self._gcloud_zone(provider, {'dnssecConfig': {'state': 'on'}})
+        self.connection.api_request.side_effect = [
+            {
+                'dnsKeys': [
+                    self._ksk(),
+                    # still being generated
+                    self._dns_key(id='2', publicKey=None),
+                    # unknown algorithm
+                    self._dns_key(id='3', algorithm='bogus'),
+                ],
+                'nextPageToken': 'next',
+            },
+            {
+                'dnsKeys': [
+                    self._dns_key(),
+                    # inactive, no digests
+                    self._dns_key(id='4', isActive=False, digests=[]),
+                    # unknown and empty digests are ignored
+                    self._ksk(
+                        id='5',
+                        isActive=False,
+                        digests=[
+                            {'type': 'bogus', 'digest': 'abc'},
+                            {'type': 'sha384', 'digest': ''},
+                        ],
+                    ),
+                    self._ksk(
+                        id='6',
+                        algorithm='rsasha256',
+                        digests=[
+                            {'type': 'sha1', 'digest': 'abc'},
+                            {'type': 'sha384', 'digest': 'def'},
+                        ],
+                    ),
+                ]
+            },
+        ]
+        with self.assertLogs(provider.log, 'WARNING') as logs:
+            keys = provider._dnssec_keys(zone)
+        self.assertTrue(any('bogus' in m for m in logs.output))
+        self.assertEqual(
+            [
+                {
+                    'dnskey': {
+                        'flags': 257,
+                        'protocol': 3,
+                        'algorithm': 13,
+                        'public_key': self.KSK,
+                    },
+                    'role': 'ksk',
+                    'state': 'active',
+                    'ds': [
+                        {
+                            'key_tag': 61465,
+                            'algorithm': 13,
+                            'digest_type': 2,
+                            'digest': self.KSK_DS_DIGEST,
+                        }
+                    ],
+                },
+                {
+                    'dnskey': {
+                        'flags': 256,
+                        'protocol': 3,
+                        'algorithm': 13,
+                        'public_key': self.ZSK,
+                    },
+                    'role': 'zsk',
+                    'state': 'active',
+                },
+                {
+                    'dnskey': {
+                        'flags': 256,
+                        'protocol': 3,
+                        'algorithm': 13,
+                        'public_key': self.ZSK,
+                    },
+                    'role': 'zsk',
+                    'state': 'retired',
+                },
+                {
+                    'dnskey': {
+                        'flags': 257,
+                        'protocol': 3,
+                        'algorithm': 13,
+                        'public_key': self.KSK,
+                    },
+                    'role': 'ksk',
+                    'state': 'retired',
+                },
+                {
+                    'dnskey': {
+                        'flags': 257,
+                        'protocol': 3,
+                        'algorithm': 8,
+                        'public_key': self.KSK,
+                    },
+                    'role': 'ksk',
+                    'state': 'active',
+                    'ds': [
+                        {
+                            'key_tag': 61465,
+                            'algorithm': 8,
+                            'digest_type': 1,
+                            'digest': 'abc',
+                        },
+                        {
+                            'key_tag': 61465,
+                            'algorithm': 8,
+                            'digest_type': 4,
+                            'digest': 'def',
+                        },
+                    ],
+                },
+            ],
+            keys,
+        )
+        self.assertEqual(
+            [
+                {'digestType': 'sha256'},
+                {'digestType': 'sha256', 'pageToken': 'next'},
+            ],
+            [
+                c.kwargs['query_params']
+                for c in self.connection.api_request.call_args_list
+            ],
+        )
+
+    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+    @skipIf(not octodns_supports_dnssec, 'octoDNS without DNSSEC support')
+    def test_dnssec_keys_core(self):
+        provider = self._get_provider()
+        zone = self._zone()
+        self._gcloud_zone(provider, {'dnssecConfig': {'state': 'on'}})
+        self.connection.api_request.return_value = {
+            'dnsKeys': [self._dns_key(), self._ksk()]
+        }
+        keys = provider.dnssec_keys(zone)
+        self.assertEqual(['ksk', 'zsk'], [k['role'] for k in keys])
+        self.assertEqual([61465, 59408], [k['key_tag'] for k in keys])
+        # core cross-checked Google's DS against the DNSKEY
+        self.assertEqual(self.KSK_DS_DIGEST, keys[0]['ds'][0]['digest'].upper())
+        self.assertEqual([], keys[1]['ds'])
+
+        # a DS that doesn't match its key is rejected
+        self.connection.api_request.return_value = {
+            'dnsKeys': [
+                self._ksk(digests=[{'type': 'sha256', 'digest': 'AB' * 32}])
+            ]
+        }
+        with self.assertRaises(ProviderException) as ctx:
+            provider.dnssec_keys(zone)
+        self.assertIn("doesn't match", str(ctx.exception))
+
+    def test_dnssec_set_state(self):
+        provider = self._get_provider()
+        zone = self._zone()
+        gcloud_zone = self._gcloud_zone(provider)
+
+        # done right away
+        self.connection.api_request.return_value = {'id': '7', 'status': 'done'}
+        provider._dnssec_set_state(gcloud_zone, zone, 'on')
+        self.connection.api_request.assert_called_once_with(
+            method='PATCH',
+            path=self.PATH,
+            data={'dnssecConfig': {'state': 'on'}},
+        )
+        gcloud_zone.reload.assert_called_once_with()
+
+        # pending, then done
+        self.connection.reset_mock()
+        gcloud_zone.reload.reset_mock()
+        self.connection.api_request.side_effect = [
+            {'id': '7', 'status': 'pending'},
+            {'id': '7', 'status': 'pending'},
+            {'id': '7', 'status': 'done'},
+        ]
+        with patch('octodns_googlecloud.time.sleep') as sleep:
+            provider._dnssec_set_state(gcloud_zone, zone, 'off')
+        self.assertEqual(2, sleep.call_count)
+        self.assertEqual(
+            [
+                ('PATCH', self.PATH),
+                ('GET', f'{self.PATH}/operations/7'),
+                ('GET', f'{self.PATH}/operations/7'),
+            ],
+            [
+                (c.kwargs['method'], c.kwargs['path'])
+                for c in self.connection.api_request.call_args_list
+            ],
+        )
+        gcloud_zone.reload.assert_called_once_with()
+
+        # never finishes, warns and moves on
+        self.connection.reset_mock()
+        gcloud_zone.reload.reset_mock()
+        self.connection.api_request.side_effect = None
+        self.connection.api_request.return_value = {
+            'id': '7',
+            'status': 'pending',
+        }
+        with patch('octodns_googlecloud.time.sleep') as sleep:
+            with self.assertLogs(provider.log, 'WARNING') as logs:
+                provider._dnssec_set_state(gcloud_zone, zone, 'on')
+        self.assertEqual(120, sleep.call_count)
+        self.assertEqual(121, self.connection.api_request.call_count)
+        self.assertTrue(any('still waiting' in m for m in logs.output))
+        gcloud_zone.reload.assert_called_once_with()
+
+    def test_dnssec_enable_stop_signing(self):
+        provider = self._get_provider()
+        zone = self._zone()
+        gcloud_zone = self._gcloud_zone(provider)
+        provider._dnssec_set_state = Mock()
+        provider._dnssec_log_ds = Mock()
+
+        provider._dnssec_enable(gcloud_zone, zone)
+        provider._dnssec_set_state.assert_called_once_with(
+            gcloud_zone, zone, 'on'
+        )
+        provider._dnssec_log_ds.assert_called_once_with(zone)
+
+        provider._dnssec_set_state.reset_mock()
+        provider._dnssec_log_ds.reset_mock()
+        provider._dnssec_stop_signing(gcloud_zone, zone)
+        provider._dnssec_set_state.assert_called_once_with(
+            gcloud_zone, zone, 'off'
+        )
+        provider._dnssec_log_ds.assert_not_called()
+
+    def test_apply_dnssec(self):
+        provider = self._get_provider()
+        zone = self._zone()
+        gcloud_zone = self._gcloud_zone(provider)
+        gcloud_zone.changes.return_value.status = 'done'
+        provider._dnssec_enable = Mock()
+        provider._dnssec_stop_signing = Mock()
+
+        # no meta
+        provider._apply(Plan(zone, zone, [], True))
+        provider._dnssec_enable.assert_not_called()
+
+        # meta without dnssec
+        provider._apply(Plan(zone, zone, [], True, meta={}))
+        provider._dnssec_enable.assert_not_called()
+
+        provider._apply(self._plan(zone, ['enable']))
+        provider._dnssec_enable.assert_called_once_with(gcloud_zone, zone)
+        provider._dnssec_stop_signing.assert_not_called()
+
+        provider._dnssec_enable.reset_mock()
+        provider._apply(self._plan(zone, ['stop_signing']))
+        provider._dnssec_enable.assert_not_called()
+        provider._dnssec_stop_signing.assert_called_once_with(gcloud_zone, zone)
+
+        with self.assertRaises(RuntimeError) as ctx:
+            provider._apply(self._plan(zone, ['withdraw_ds']))
+        self.assertEqual(
+            'unit.tests.: unsupported DNSSEC operation withdraw_ds',
+            str(ctx.exception),
+        )
+
+    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+    @skipIf(not octodns_supports_dnssec, 'octoDNS without DNSSEC support')
+    def test_apply_dnssec_meta_needs_dnssec_config(self):
+        provider = self._get_provider()
+        gcloud_zone = self._gcloud_zone(provider)
+        gcloud_zone.changes.return_value.status = 'done'
+        provider._dnssec_enable = Mock()
+        meta = {
+            'dnssec': {
+                'state': {'signing': False},
+                'enabled': True,
+                'operations': ['enable'],
+            }
+        }
+
+        # operations in meta, but the desired zone doesn't configure dnssec,
+        # so they aren't core's and nothing runs
+        zone = Zone('unit.tests.', [])
+        plan = Plan(zone, zone, [], True, meta=meta)
+        self.assertIsNone(plan.dnssec_meta)
+        provider._apply(plan)
+        provider._dnssec_enable.assert_not_called()
+
+        # with dnssec configured they run
+        zone = self._zone()
+        plan = Plan(zone, zone, [], True, meta=meta)
+        provider._apply(plan)
+        provider._dnssec_enable.assert_called_once_with(gcloud_zone, zone)
+
+    def test_apply_dnssec_new_zone(self):
+        provider = self._get_provider()
+        zone = self._zone()
+        provider._gcloud_zones = {'other.tests.': Mock()}
+        created = self._gcloud_zone(provider, exists=False)
+        created.changes.return_value.status = 'done'
+        provider._create_gcloud_zone = Mock(return_value=created)
+        provider._dnssec_enable = Mock()
+
+        provider._apply(self._plan(zone, ['enable']))
+        provider._create_gcloud_zone.assert_called_once_with('unit.tests.')
+        provider._dnssec_enable.assert_called_once_with(created, zone)
+
+    def test_apply_dnssec_end_to_end(self):
+        provider = self._get_provider()
+        zone = self._zone()
+        gcloud_zone = self._gcloud_zone(provider)
+        gcloud_zone.changes.return_value.status = 'done'
+        self.connection.api_request.return_value = {'id': '7', 'status': 'done'}
+        provider._dnssec_log_ds = Mock()
+
+        provider._apply(self._plan(zone, ['enable']))
+        self.connection.api_request.assert_called_once_with(
+            method='PATCH',
+            path=self.PATH,
+            data={'dnssecConfig': {'state': 'on'}},
+        )
+        gcloud_zone.reload.assert_called_once_with()
+        provider._dnssec_log_ds.assert_called_once_with(zone)
+
+    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+    @skipIf(not octodns_supports_dnssec, 'octoDNS without DNSSEC support')
+    def test_apply_dnssec_enable_logs_ds(self):
+        provider = self._get_provider()
+        zone = self._zone()
+        gcloud_zone = self._gcloud_zone(provider)
+        gcloud_zone.changes.return_value.status = 'done'
+
+        def reload():
+            gcloud_zone._properties = {'dnssecConfig': {'state': 'on'}}
+
+        gcloud_zone.reload.side_effect = reload
+
+        def api_request(method, path, query_params=None, data=None):
+            if method == 'PATCH':
+                return {'id': '7', 'status': 'done'}
+            if path.endswith('/operations'):
+                return {'operations': operations}
+            return {'dnsKeys': [self._dns_key(), self._ksk()]}
+
+        self.connection.api_request.side_effect = api_request
+
+        # done, core's real _dnssec_log_ds logs the KSK's DS
+        operations = [{'id': '7', 'status': 'done'}]
+        with self.assertLogs(provider.log, 'INFO') as logs:
+            provider._apply(self._plan(zone, ['enable']))
+        ds = [m for m in logs.output if 'DS for unit.tests.' in m]
+        self.assertEqual(1, len(ds))
+        self.assertIn(f'61465 13 2 {self.KSK_DS_DIGEST.lower()}', ds[0])
+
+        # still pending at Google, the DS isn't ready yet
+        gcloud_zone._properties = {}
+        operations = [{'id': '7', 'status': 'pending'}]
+        with self.assertLogs(provider.log, 'INFO') as logs:
+            provider._apply(self._plan(zone, ['enable']))
+        self.assertTrue(
+            any('not ready to publish' in m for m in logs.output), logs.output
+        )
+        self.assertFalse(any('DS for unit.tests.' in m for m in logs.output))
+
+    def test_process_desired_zone_private(self):
+        zone = self._zone()
+
+        # strict
+        provider = self._get_provider(strict_supports=True)
+        self._gcloud_zone(provider, {'visibility': 'private'})
+        with self.assertRaises(SupportsException) as ctx:
+            provider._process_desired_zone(zone)
+        self.assertIn(
+            'DNSSEC not supported for private zone unit.tests.',
+            str(ctx.exception),
+        )
+
+        # not strict, the dnssec config is dropped
+        provider = self._get_provider()
+        self._gcloud_zone(provider, {'visibility': 'private'})
+        with self.assertLogs(provider.log, 'WARNING') as logs:
+            desired = provider._process_desired_zone(zone)
+        self.assertEqual({}, desired.dnssec)
+        self.assertTrue(any('ignoring dnssec config' in m for m in logs.output))
+
+    def test_process_desired_zone_untouched(self):
+        provider = self._get_provider()
+
+        # public zone
+        zone = self._zone()
+        self._gcloud_zone(provider)
+        self.assertEqual(
+            {'enabled': True}, provider._process_desired_zone(zone).dnssec
+        )
+
+        # zone doesn't exist yet
+        provider._gcloud_zones = {'other.tests.': Mock()}
+        self.assertEqual(
+            {'enabled': True}, provider._process_desired_zone(zone).dnssec
+        )
+
+        # disabled, private or not
+        zone = self._zone(enabled=False)
+        self._gcloud_zone(provider, {'visibility': 'private'})
+        self.assertEqual(
+            {'enabled': False}, provider._process_desired_zone(zone).dnssec
+        )
+
+        # no dnssec at all, e.g. released octoDNS core
+        zone = Zone('unit.tests.', [])
+        if hasattr(zone, 'dnssec'):
+            zone.dnssec = {}
+        desired = provider._process_desired_zone(zone)
+        self.assertIs(zone, desired)
+        self.assertEqual({}, getattr(desired, 'dnssec', {}))
+
+    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+    @skipIf(not octodns_supports_dnssec, 'octoDNS without DNSSEC support')
+    def test_plan(self):
+        provider = self._get_provider()
+        gcloud_zone = self._gcloud_zone(provider)
+        provider.populate = Mock(return_value=True)
+        # no operations, no keys
+        self.connection.api_request.return_value = {}
+
+        enable = Zone('unit.tests.', [], dnssec={'enabled': True})
+        disable = Zone('unit.tests.', [], dnssec={'enabled': False})
+
+        # off
+        plan = provider.plan(enable)
+        self.assertEqual(['enable'], plan.meta['dnssec']['operations'])
+        self.assertEqual(
+            {'signing': False, 'provider_state': 'off'},
+            {
+                k: v
+                for k, v in plan.meta['dnssec']['state'].items()
+                if k in ('signing', 'provider_state')
+            },
+        )
+        self.assertIsNone(provider.plan(disable))
+
+        # on and transfer
+        for state in ('on', 'transfer'):
+            gcloud_zone._properties = {'dnssecConfig': {'state': state}}
+            self.assertIsNone(provider.plan(enable))
+            plan = provider.plan(disable)
+            self.assertEqual(
+                ['stop_signing'], plan.meta['dnssec']['operations']
+            )
+
+        # private zones are never signed
+        gcloud_zone._properties = {'visibility': 'private'}
+        self.assertIsNone(provider.plan(enable))
+
+        # a pending operation holds DNSSEC planning
+        gcloud_zone._properties = {'dnssecConfig': {'state': 'off'}}
+        self.connection.api_request.return_value = {
+            'operations': [{'status': 'pending'}]
+        }
+        self.assertIsNone(provider.plan(enable))
+        gcloud_zone._properties = {'dnssecConfig': {'state': 'on'}}
+        self.assertIsNone(provider.plan(disable))
+
+    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+    @skipIf(not octodns_supports_dnssec, 'octoDNS without DNSSEC support')
+    def test_apply_core_plan(self):
+        from octodns.provider.base import DnssecOperation
+
+        provider = self._get_provider()
+        gcloud_zone = self._gcloud_zone(provider)
+        gcloud_zone.changes.return_value.status = 'done'
+        provider.populate = Mock(return_value=True)
+        provider._dnssec_enable = Mock()
+        provider._dnssec_stop_signing = Mock()
+        # no operations
+        self.connection.api_request.return_value = {}
+
+        # core plans DnssecOperation members, which _apply runs
+        plan = provider.plan(Zone('unit.tests.', [], dnssec={'enabled': True}))
+        self.assertEqual(
+            [DnssecOperation.ENABLE], plan.meta['dnssec']['operations']
+        )
+        self.assertEqual({'dnssec': plan.meta['dnssec']}, plan.dnssec_meta)
+        provider._apply(plan)
+        provider._dnssec_enable.assert_called_once_with(
+            gcloud_zone, plan.desired
+        )
+
+        gcloud_zone._properties = {'dnssecConfig': {'state': 'on'}}
+        plan = provider.plan(Zone('unit.tests.', [], dnssec={'enabled': False}))
+        self.assertEqual(
+            [DnssecOperation.STOP_SIGNING], plan.meta['dnssec']['operations']
+        )
+        provider._apply(plan)
+        provider._dnssec_stop_signing.assert_called_once_with(
+            gcloud_zone, plan.desired
+        )
