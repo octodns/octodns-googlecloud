@@ -198,11 +198,13 @@ class GoogleCloudProvider(BaseProvider):
                 timeout = i * self.CHANGE_LOOP_WAIT
                 raise RuntimeError(f"Timeout reached after {timeout} seconds")
 
-        # Plan.meta only exists in octoDNS 1.11 and later. Done after the
-        # records so a zone that doesn't exist yet has been created.
-        dnssec = (getattr(plan, 'meta', None) or {}).get('dnssec')
-        if dnssec:
-            for operation in dnssec['operations']:
+        # The DNSSEC operations core planned, exactly as its processors and
+        # disable checks see them. Plan.dnssec_meta only exists in octoDNS
+        # releases with DNSSEC support, the only ones that plan DNSSEC. Done
+        # after the records so a zone that doesn't exist yet has been created.
+        dnssec_meta = getattr(plan, 'dnssec_meta', None)
+        if dnssec_meta:
+            for operation in dnssec_meta['dnssec']['operations']:
                 try:
                     fn = getattr(self, self._DNSSEC_OPERATIONS[operation])
                 except KeyError:

@@ -817,7 +817,7 @@ class TestGoogleCloudDnssec(TestCase):
         return key
 
     def _plan(self, zone, operations):
-        return Plan(
+        plan = Plan(
             zone,
             zone,
             [],
@@ -830,6 +830,11 @@ class TestGoogleCloudDnssec(TestCase):
                 }
             },
         )
+        if not hasattr(Plan, 'dnssec_meta'):
+            # TODO(dnssec): remove this once octodns core with DNSSEC support
+            # is released, it stands in for Plan.dnssec_meta
+            plan.dnssec_meta = {'dnssec': plan.meta['dnssec']}
+        return plan
 
     def test_supports(self):
         provider = self._get_provider()
@@ -1307,6 +1312,35 @@ class TestGoogleCloudDnssec(TestCase):
             'unit.tests.: unsupported DNSSEC operation withdraw_ds',
             str(ctx.exception),
         )
+
+    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+    @skipIf(not octodns_supports_dnssec, 'octoDNS without DNSSEC support')
+    def test_apply_dnssec_meta_needs_dnssec_config(self):
+        provider = self._get_provider()
+        gcloud_zone = self._gcloud_zone(provider)
+        gcloud_zone.changes.return_value.status = 'done'
+        provider._dnssec_enable = Mock()
+        meta = {
+            'dnssec': {
+                'state': {'signing': False},
+                'enabled': True,
+                'operations': ['enable'],
+            }
+        }
+
+        # operations in meta, but the desired zone doesn't configure dnssec,
+        # so they aren't core's and nothing runs
+        zone = Zone('unit.tests.', [])
+        plan = Plan(zone, zone, [], True, meta=meta)
+        self.assertIsNone(plan.dnssec_meta)
+        provider._apply(plan)
+        provider._dnssec_enable.assert_not_called()
+
+        # with dnssec configured they run
+        zone = self._zone()
+        plan = Plan(zone, zone, [], True, meta=meta)
+        provider._apply(plan)
+        provider._dnssec_enable.assert_called_once_with(gcloud_zone, zone)
 
     def test_apply_dnssec_new_zone(self):
         provider = self._get_provider()
