@@ -223,8 +223,8 @@ class GoogleCloudProvider(BaseProvider):
 
     def _get_gcloud_zones(self, page_token=None):
         """
-        Recursively fetches zones from Google Cloud DNS API and put the
-        returned `ManagedZone` objects in cache.
+        Fetches zones from Google Cloud DNS API and put the returned
+        `ManagedZone` objects in cache once all of them are there.
 
         This function should not be called directly, please use
         `GoogleCloudProvider.gcloud_zones()` instead.
@@ -234,13 +234,20 @@ class GoogleCloudProvider(BaseProvider):
         :return: void
         """
 
-        gcloud_zones = self.gcloud_client.list_zones(page_token=page_token)
-        for gcloud_zone in gcloud_zones:
-            if self._filter_zone(gcloud_zone):
-                self._gcloud_zones[gcloud_zone.dns_name] = gcloud_zone
+        zones = {}
+        while True:
+            gcloud_zones = self.gcloud_client.list_zones(page_token=page_token)
+            for gcloud_zone in gcloud_zones:
+                if self._filter_zone(gcloud_zone):
+                    zones[gcloud_zone.dns_name] = gcloud_zone
 
-        if gcloud_zones.next_page_token:
-            self._get_gcloud_zones(gcloud_zones.next_page_token)
+            page_token = gcloud_zones.next_page_token
+            if not page_token:
+                break
+
+        # Zones are planned in parallel, a partially filled cache would make
+        # the zones that aren't in it yet look like they don't exist
+        self._gcloud_zones.update(zones)
 
     def _get_gcloud_zone_records(self, gcloud_zone, page_token=None):
         """

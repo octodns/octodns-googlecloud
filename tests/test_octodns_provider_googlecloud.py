@@ -654,6 +654,30 @@ class TestGoogleCloudProvider(TestCase):
             msg="Check that private zones are not returned when filtering for public zones",
         )
 
+    def test_gcloud_zones_not_partial(self):
+        provider = self._get_provider()
+        zones = [
+            DummyGoogleCloudZone('first.tests.'),
+            DummyGoogleCloudZone('second.tests.'),
+        ]
+        seen = []
+
+        def pages():
+            yield zones[0]
+            # what another thread gets while the next page is being fetched
+            seen.append(provider.gcloud_zones.get('second.tests.'))
+            yield zones[1]
+
+        provider.gcloud_client = Mock()
+        provider.gcloud_client.list_zones = Mock(
+            side_effect=[DummyIterator(pages()), DummyIterator(zones)]
+        )
+
+        self.assertEqual(
+            ['first.tests.', 'second.tests.'], list(provider.gcloud_zones)
+        )
+        self.assertEqual([zones[1]], seen)
+
     def test__get_rrsets(self):
         provider = self._get_provider()
         dummy_gcloud_zone = DummyGoogleCloudZone("unit.tests")
