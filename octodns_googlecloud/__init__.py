@@ -6,6 +6,7 @@ import re
 import shlex
 import time
 from logging import getLogger
+from threading import Lock
 from uuid import uuid4
 
 from google.cloud import dns
@@ -88,7 +89,9 @@ class GoogleCloudProvider(BaseProvider):
         self.log = getLogger(f'GoogleCloudProvider[{id}]')
         self.id = id
 
-        self._gcloud_zones = {}
+        # None until the zones have been listed, an account may not have any
+        self._gcloud_zones = None
+        self._gcloud_zones_lock = Lock()
         self._gcloud_zones_records = {}
 
         super().__init__(id, *args, **kwargs)
@@ -192,7 +195,7 @@ class GoogleCloudProvider(BaseProvider):
         gcloud_zone.create(client=self.gcloud_client)
 
         # add this new zone to the list of zones.
-        self._gcloud_zones[gcloud_zone.dns_name] = gcloud_zone
+        self.gcloud_zones[gcloud_zone.dns_name] = gcloud_zone
 
         self.log.info(f"Created zone {zone_name}. Fqdn {dns_name}.")
 
@@ -247,7 +250,7 @@ class GoogleCloudProvider(BaseProvider):
 
         # Zones are planned in parallel, a partially filled cache would make
         # the zones that aren't in it yet look like they don't exist
-        self._gcloud_zones.update(zones)
+        self._gcloud_zones = zones
 
     def _get_gcloud_zone_records(self, gcloud_zone, page_token=None):
         """
@@ -302,10 +305,13 @@ class GoogleCloudProvider(BaseProvider):
         :type return: dict of str: google.cloud.dns.ManagedZone
         """
 
-        if not self._gcloud_zones:
-            self._get_gcloud_zones()
+        # Zones are planned in parallel, the first thread here lists the zones
+        # and the others wait for its result rather than listing them again
+        with self._gcloud_zones_lock:
+            if self._gcloud_zones is None:
+                self._get_gcloud_zones()
 
-        return self._gcloud_zones
+            return self._gcloud_zones
 
     def gcloud_zone_records(self, gcloud_zone):
         """
