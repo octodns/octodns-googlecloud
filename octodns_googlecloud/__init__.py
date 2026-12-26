@@ -251,8 +251,8 @@ class GoogleCloudProvider(BaseProvider):
 
     def _get_gcloud_zone_records(self, gcloud_zone, page_token=None):
         """
-        Recursively fetches zone records from Google Cloud DNS API and put the
-        returned `ResourceRecordSet` objects in cache.
+        Fetches zone records from Google Cloud DNS API and put the returned
+        `ResourceRecordSet` objects in cache once all of them are there.
 
         This function should not be called directly, please use
         `GoogleCloudProvider.gcloud_zone_records()` instead.
@@ -265,19 +265,22 @@ class GoogleCloudProvider(BaseProvider):
         :type return: list of google.cloud.dns.ResourceRecordSet
         """
 
-        if not self._gcloud_zones_records.get(gcloud_zone.dns_name):
-            self._gcloud_zones_records[gcloud_zone.dns_name] = []
-
-        iterator = gcloud_zone.list_resource_record_sets(page_token=page_token)
-        self._gcloud_zones_records[gcloud_zone.dns_name].extend(iterator)
-
-        # There's more results.
-        if iterator.next_page_token:
-            self._get_gcloud_zone_records(
-                gcloud_zone, page_token=iterator.next_page_token
+        records = []
+        while True:
+            iterator = gcloud_zone.list_resource_record_sets(
+                page_token=page_token
             )
+            records.extend(iterator)
 
-        return self._gcloud_zones_records[gcloud_zone.dns_name]
+            page_token = iterator.next_page_token
+            if not page_token:
+                break
+
+        # If a page fails nothing is cached, a partial list would make the
+        # records that aren't in it look like they don't exist
+        self._gcloud_zones_records[gcloud_zone.dns_name] = records
+
+        return records
 
     def _get_record_gcloud_value(self, gcloud_zone, existing_record):
         fqdn = existing_record.fqdn

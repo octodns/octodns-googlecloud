@@ -678,6 +678,39 @@ class TestGoogleCloudProvider(TestCase):
         )
         self.assertEqual([zones[1]], seen)
 
+    def test_gcloud_zone_records_failure_not_cached(self):
+        provider = self._get_provider()
+        records = [
+            DummyResourceRecordSet('a.unit.tests.', 'A', 60, ['1.2.3.4']),
+            DummyResourceRecordSet('b.unit.tests.', 'A', 60, ['1.2.3.4']),
+        ]
+        gcloud_zone = Mock()
+        gcloud_zone.dns_name = 'unit.tests.'
+        gcloud_zone.list_resource_record_sets = Mock(
+            side_effect=[
+                # the second page fails
+                DummyIterator(records[:1], 'page-2'),
+                RuntimeError('boom'),
+                # both pages work
+                DummyIterator(records[:1], 'page-2'),
+                DummyIterator(records[1:]),
+            ]
+        )
+
+        with self.assertRaises(RuntimeError):
+            provider.gcloud_zone_records(gcloud_zone)
+        self.assertEqual({}, provider._gcloud_zones_records)
+
+        # the next access starts over and gets everything
+        self.assertEqual(records, provider.gcloud_zone_records(gcloud_zone))
+        self.assertEqual(
+            [None, 'page-2', None, 'page-2'],
+            [
+                c.kwargs['page_token']
+                for c in gcloud_zone.list_resource_record_sets.call_args_list
+            ],
+        )
+
     def test__get_rrsets(self):
         provider = self._get_provider()
         dummy_gcloud_zone = DummyGoogleCloudZone("unit.tests")
