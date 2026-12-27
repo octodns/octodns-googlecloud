@@ -2,6 +2,9 @@
 #
 #
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+from time import sleep
 from unittest import TestCase, skipIf
 from unittest.mock import Mock, PropertyMock, patch
 
@@ -611,6 +614,7 @@ class TestGoogleCloudProvider(TestCase):
             return_value=DummyIterator([dummy_public_zone, dummy_private_zone])
         )
         # No filtering, should return both public and private zones
+        provider._gcloud_zones = None
         provider.private = None
         gcloud_zone = provider.gcloud_zones
         self.assertIsNotNone(gcloud_zone)
@@ -661,6 +665,130 @@ class TestGoogleCloudProvider(TestCase):
             msg="Check that private zones are not returned when filtering for public zones",
         )
 
+    def test_gcloud_zones_not_partial(self):
+        provider = self._get_provider()
+        zones = [
+            DummyGoogleCloudZone('first.tests.'),
+            DummyGoogleCloudZone('second.tests.'),
+        ]
+        seen = []
+
+        def pages():
+            yield zones[0]
+            # nothing is published while the listing is still in progress
+            seen.append(provider._gcloud_zones)
+            yield zones[1]
+
+        provider.gcloud_client = Mock()
+        provider.gcloud_client.list_zones = Mock(
+            return_value=DummyIterator(pages())
+        )
+
+        self.assertEqual(
+            ['first.tests.', 'second.tests.'], list(provider.gcloud_zones)
+        )
+        self.assertEqual([None], seen)
+
+    def test_gcloud_zones_listed_once(self):
+        provider = self._get_provider()
+        pages = {
+            None: (DummyGoogleCloudZone('first.tests.'), 'page-2'),
+            'page-2': (DummyGoogleCloudZone('second.tests.'), None),
+        }
+
+        def list_zones(page_token=None):
+            # give the other threads time to ask for the zones too
+            sleep(0.05)
+            zone, next_page_token = pages[page_token]
+            return DummyIterator([zone], next_page_token)
+
+        provider.gcloud_client = Mock()
+        provider.gcloud_client.list_zones = Mock(side_effect=list_zones)
+
+        n = 4
+        barrier = Barrier(n, timeout=10)
+
+        def get_zones(_):
+            barrier.wait()
+            return list(provider.gcloud_zones)
+
+        with ThreadPoolExecutor(max_workers=n) as executor:
+            seen = list(executor.map(get_zones, range(n)))
+
+        self.assertEqual([['first.tests.', 'second.tests.']] * n, seen)
+        # once per page, not once per page per thread
+        self.assertEqual(2, provider.gcloud_client.list_zones.call_count)
+
+    def test_gcloud_zones_empty_is_cached(self):
+        provider = self._get_provider()
+        provider.gcloud_client = Mock()
+        provider.gcloud_client.list_zones = Mock(return_value=DummyIterator([]))
+
+        self.assertEqual({}, provider.gcloud_zones)
+        self.assertEqual({}, provider.gcloud_zones)
+        provider.gcloud_client.list_zones.assert_called_once()
+
+        # zones created later on are added to it
+        zone = provider._create_gcloud_zone('new.tests.')
+        self.assertEqual({zone.dns_name: zone}, provider.gcloud_zones)
+        provider.gcloud_client.list_zones.assert_called_once()
+
+    def test_gcloud_zones_failure_not_cached(self):
+        provider = self._get_provider()
+        zones = [
+            DummyGoogleCloudZone('first.tests.'),
+            DummyGoogleCloudZone('second.tests.'),
+        ]
+        provider.gcloud_client = Mock()
+        provider.gcloud_client.list_zones = Mock(
+            side_effect=[
+                DummyIterator(zones[:1], 'page-2'),
+                RuntimeError('boom'),
+                DummyIterator(zones),
+            ]
+        )
+
+        with self.assertRaises(RuntimeError):
+            provider.gcloud_zones
+
+        # the lock was released and the next access starts over
+        self.assertEqual(
+            ['first.tests.', 'second.tests.'], list(provider.gcloud_zones)
+        )
+
+    def test_gcloud_zone_records_failure_not_cached(self):
+        provider = self._get_provider()
+        records = [
+            DummyResourceRecordSet('a.unit.tests.', 'A', 60, ['1.2.3.4']),
+            DummyResourceRecordSet('b.unit.tests.', 'A', 60, ['1.2.3.4']),
+        ]
+        gcloud_zone = Mock()
+        gcloud_zone.dns_name = 'unit.tests.'
+        gcloud_zone.list_resource_record_sets = Mock(
+            side_effect=[
+                # the second page fails
+                DummyIterator(records[:1], 'page-2'),
+                RuntimeError('boom'),
+                # both pages work
+                DummyIterator(records[:1], 'page-2'),
+                DummyIterator(records[1:]),
+            ]
+        )
+
+        with self.assertRaises(RuntimeError):
+            provider.gcloud_zone_records(gcloud_zone)
+        self.assertEqual({}, provider._gcloud_zones_records)
+
+        # the next access starts over and gets everything
+        self.assertEqual(records, provider.gcloud_zone_records(gcloud_zone))
+        self.assertEqual(
+            [None, 'page-2', None, 'page-2'],
+            [
+                c.kwargs['page_token']
+                for c in gcloud_zone.list_resource_record_sets.call_args_list
+            ],
+        )
+
     def test__get_rrsets(self):
         provider = self._get_provider()
         dummy_gcloud_zone = DummyGoogleCloudZone("unit.tests")
@@ -689,6 +817,7 @@ class TestGoogleCloudProvider(TestCase):
         provider = self._get_provider()
 
         provider.gcloud_client = Mock()
+        provider.gcloud_client.list_zones = Mock(return_value=DummyIterator([]))
         provider.gcloud_client.zone = Mock(side_effect=_create_dummy_zone)
 
         mock_zone = provider._create_gcloud_zone(

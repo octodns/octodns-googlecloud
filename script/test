@@ -7,4 +7,4 @@ source "${SCRIPT_PATH}/common.sh"
 
 export GOOGLE_APPLICATION_CREDENTIALS=
 
-pytest --disable-network "$@"
+pytest --disable-socket "$@"
