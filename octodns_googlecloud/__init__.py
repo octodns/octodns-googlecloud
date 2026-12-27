@@ -398,8 +398,6 @@ class GoogleCloudProvider(BaseProvider):
             '_dnssec_enable: enabling DNSSEC for %s', zone.decoded_name
         )
         self._dnssec_set_state(gcloud_zone, zone, 'on')
-        # core's, best effort
-        self._dnssec_log_ds(zone)
 
     def _dnssec_stop_signing(self, gcloud_zone, zone):
         self.log.info(
